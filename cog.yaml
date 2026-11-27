@@ -11,4 +11,4 @@ build:
         - type: secret
           id: HF_TOKEN
           target: /run/secrets/HF_TOKEN
-predict: 'predict.py:Predictor'
+run: "predict.py:Runner"
