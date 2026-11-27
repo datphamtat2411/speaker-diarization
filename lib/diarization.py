@@ -1,124 +1,46 @@
-import collections
-import datetime
+"""Format raw diarization turns for the original Konieshadow file contract."""
+import math
+from decimal import Decimal, ROUND_HALF_UP
 
-import numpy as np
+
+def _milliseconds(seconds):
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError('Invalid speaker timestamp')
+    return int((Decimal(str(seconds)) * 1000).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
 
 
-class SpeakerLabelGenerator:
-    def __init__(self):
-        self.speakers = {}
-        self.labels = []
-        self.next_speaker = ord('A')
-        self.count = 0
-
-    def get(self, name):
-        if name not in self.speakers:
-            current = chr(self.next_speaker)
-            self.speakers[name] = current
-            self.labels.append(current)
-            self.next_speaker += 1
-            self.count += 1
-        return self.speakers[name]
-
-    def get_all(self):
-        return self.labels
+def _timestamp(ms):
+    seconds, fraction = divmod(ms, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours}:{minutes:02d}:{seconds:02d}.{fraction:03d}'
 
 
 class DiarizationPostProcessor:
-    def __init__(self):
-        self.MIN_SEGMENT_DURATION = 1.0
-        self.labels = None
-
     def empty_result(self):
-        return {
-            "segments": [],
-            "speakers": {
-                "count": 0,
-                "labels": [],
-                "embeddings": {},
-            },
-        }
+        return {'segments': [], 'speakers': {'count': 0, 'labels': [], 'embeddings': {}}}
 
-    def process_v3(self, diarization):
-        """
-        Process pyannote 3.x version diarization results
-        This version doesn't require separate embeddings parameter
-        """
-        print('Post-processing diarization results...')
-        # Create new label generator
-        self.labels = SpeakerLabelGenerator()
-
-        # Process diarization results
-        clean_segments = self.clean_segments_v3(diarization)
-        merged_segments = self.merge_segments(clean_segments)
-
-        # Create final output
-        segments = self.format_segments(merged_segments)
-        speaker_count = self.labels.count
-        speaker_labels = self.labels.get_all()
-        
-        return {
-            "segments": segments,
-            "speakers": {
-                "count": speaker_count,
-                "labels": speaker_labels,
-                "embeddings": {},  # v3 version doesn't provide embeddings for now
-            },
-        }
-
-    def clean_segments_v3(self, diarization):
-        """Clean segments for v3 version, no embeddings needed"""
-        speaker_time = collections.defaultdict(float)
-        total_time = 0.0
-        for segment, _, speaker in diarization.itertracks(yield_label=True):
-            # Filter out segments that are too short
-            if segment.duration < self.MIN_SEGMENT_DURATION:
-                continue
-            speaker_time[speaker] += segment.duration
-            total_time += segment.duration
-
-        # Filter out speakers with too little speaking time
-        # (these might be overlapping parts misclassified as independent speakers)
-        speakers = set([
-            speaker
-            for speaker, time in speaker_time.items()
-            if time > total_time * 0.01
-        ])
-
+    def process(self, annotation):
+        turns = []
+        for segment, _, speaker in annotation.itertracks(yield_label=True):
+            if segment.end <= segment.start:
+                raise ValueError('Invalid speaker interval')
+            start, end = _milliseconds(segment.start), _milliseconds(segment.end)
+            # Core API uses integer milliseconds. Preserve even sub-ms turns
+            # without emitting zero-duration intervals rejected by its parser.
+            end = max(start + 1, end)
+            turns.append((start, end, str(speaker)))
+        turns.sort(key=lambda turn: (turn[0], turn[2], turn[1]))
+        mapping = {}
         segments = []
-        for segment, _, speaker in diarization.itertracks(yield_label=True):
-            if (speaker not in speakers) or segment.duration < self.MIN_SEGMENT_DURATION:
-                continue
-            segments.append({
-                "speaker": self.labels.get(speaker),
-                "start": segment.start,
-                "stop": segment.end,
-            })
-        return segments
+        for start, end, speaker in turns:
+            if speaker not in mapping:
+                mapping[speaker] = f'SPEAKER_{len(mapping):02d}'
+            segments.append({'speaker': mapping[speaker], 'start': _timestamp(start), 'stop': _timestamp(end)})
+        if len(segments) > 100_000 or len(mapping) > 1000:
+            raise ValueError('Diarization output exceeds supported contract limits')
+        return {'segments': segments, 'speakers': {'count': len(mapping), 'labels': list(mapping.values()), 'embeddings': {}}}
 
-    def merge_segments(self, clean_segments):
-        # merge adjacent segments if they have the same speaker and are close enough
-        merged = []
-        for segment in clean_segments:
-            if not merged:
-                merged.append(segment)
-                continue
-            if merged[-1]["speaker"] == segment["speaker"]:
-                if segment["start"] - merged[-1]["stop"] < 2.0 * self.MIN_SEGMENT_DURATION:
-                    merged[-1]["stop"] = segment["stop"]
-                    continue
-            merged.append(segment)
-        return merged
-
-    def format_segments(self, emb_segments):
-        def format_ts(ts):
-            return str(datetime.timedelta(seconds=ts))
-
-        segments = []
-        for segment in emb_segments:
-            segments.append({
-                "speaker": segment["speaker"],
-                "start": format_ts(segment["start"]),
-                "stop": format_ts(segment["stop"]),
-            })
-        return segments
+    def process_v3(self, annotation):
+        """Retain the old helper entry point for local callers."""
+        return self.process(annotation)

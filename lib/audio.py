@@ -1,45 +1,34 @@
-import pathlib
-import os
-import tempfile
+"""Decode audio with system FFmpeg; preserve the full source timeline."""
 import subprocess
-
-import static_ffmpeg
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 class AudioPreProcessor:
     def __init__(self):
-        tmpdir = pathlib.Path(tempfile.mkdtemp())
-        self.output_path = str(tmpdir / 'audio.wav')
+        self._temp = None
+        self.output_path = None
         self.error = None
 
     def process(self, audio_file):
-        # converts audio file to 16kHz 16bit mono wav using static-ffmpeg...
-        print('pre-processing audio file...')
-        
+        self.cleanup()
+        self.error = None
+        self._temp = TemporaryDirectory(prefix='diarization-')
+        self.output_path = str(Path(self._temp.name) / 'audio.wav')
         try:
-            # Get static-ffmpeg executable path
-            ffmpeg_path, _ = static_ffmpeg.run.get_or_fetch_platform_executables_else_raise()
-            
-            # Build ffmpeg command
-            cmd = [
-                ffmpeg_path,
-                '-i', audio_file,
-                '-vn',  # Disable video
-                '-acodec', 'pcm_s16le',  # 16-bit PCM encoding
-                '-ac', '1',  # Mono channel
-                '-ar', '16000',  # 16kHz sample rate
-                '-f', 'wav',  # WAV format
-                '-y',  # Overwrite output file
-                self.output_path
-            ]
-            
-            # Run command using subprocess
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                self.error = result.stderr
-        except Exception as e:
-            self.error = str(e)
+            subprocess.run([
+                'ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(audio_file),
+                '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000',
+                '-c:a', 'pcm_s16le', '-f', 'wav', self.output_path,
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        except (OSError, subprocess.SubprocessError):
+            self.error = 'Audio decoding failed'
+            self.cleanup()
+            raise RuntimeError(self.error) from None
+        return self.output_path
 
     def cleanup(self):
-        if os.path.exists(self.output_path):
-            os.remove(self.output_path)
+        if self._temp is not None:
+            self._temp.cleanup()
+            self._temp = None
+        self.output_path = None

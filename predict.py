@@ -1,6 +1,4 @@
-"""
-Optimized speaker diarization predictor using core module
-"""
+"""Replicate file-in/file-out speaker diarization (Community-1)."""
 import json
 import tempfile
 from typing import Optional
@@ -11,46 +9,20 @@ from lib.speaker_diarization_core import SpeakerDiarizationCore
 
 class Predictor(BasePredictor):
     def setup(self):
-        """Initialize speaker diarization core"""
-        self.core = SpeakerDiarizationCore(
-            model_name="pyannote/speaker-diarization-3.1",
-            use_gpu=True,
-            enable_compile=True
-        )
+        self.core = SpeakerDiarizationCore()
         self.core.setup()
 
     def predict(
         self,
-        audio: CogPath = Input(
-            description="Audio file",
-            default="https://r2.getcastify.com/lex_ai_john_carmack_1.wav"
-        ),
-        num_speakers: Optional[int] = Input(
-            description="Number of speakers (if known)", 
-            default=None
-        ),
-        min_speakers: Optional[int] = Input(
-            description="Minimum number of speakers", 
-            default=None
-        ),
-        max_speakers: Optional[int] = Input(
-            description="Maximum number of speakers", 
-            default=None
-        ),
+        audio: CogPath = Input(description='Audio file'),
+        num_speakers: Optional[int] = Input(description='Exact speaker count, if known', default=None),
+        min_speakers: Optional[int] = Input(description='Minimum speaker count', default=None),
+        max_speakers: Optional[int] = Input(description='Maximum speaker count', default=None),
     ) -> CogPath:
-        """Run optimized prediction"""
-
-        # Use core module to process audio
-        result = self.core.process_audio_file(
-            audio_path=str(audio),
-            num_speakers=num_speakers,
-            min_speakers=min_speakers,
-            max_speakers=max_speakers
-        )
-
-        # Output results
-        output = CogPath(tempfile.mkdtemp()) / "output.json"
-        with open(output, "w") as f:
-            f.write(json.dumps(result, indent=2))
-        
-        return output 
+        result = self.core.process_audio_file(str(audio), num_speakers, min_speakers, max_speakers)
+        data = json.dumps(result, ensure_ascii=True, allow_nan=False).encode('utf-8')
+        if len(data) > 8 * 1024 * 1024:
+            raise ValueError('Diarization output exceeds supported size')
+        output = CogPath(tempfile.mkdtemp(prefix='diarization-output-')) / 'output.json'
+        output.write_bytes(data)
+        return output

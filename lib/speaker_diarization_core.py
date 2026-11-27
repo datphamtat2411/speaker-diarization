@@ -1,146 +1,78 @@
-"""
-Speaker diarization core module
-Provides reusable speaker diarization functionality with local model caching and GPU optimization
-"""
+"""Community-1 inference using bundled weights; no ASR or runtime HF token."""
 import os
-import torch
+import wave
 from pathlib import Path
-from typing import Optional, Dict, Any
+from threading import Lock
 
-import static_ffmpeg
-from pyannote.audio import Pipeline
-
-from .diarization import DiarizationPostProcessor
+# Disable optional upstream telemetry before importing pyannote.
+os.environ.setdefault('PYANNOTE_METRICS_ENABLED', '0')
 from .audio import AudioPreProcessor
+from .diarization import DiarizationPostProcessor
+
+
+def speaker_hints(num_speakers=None, min_speakers=None, max_speakers=None):
+    hints = {'num_speakers': num_speakers, 'min_speakers': min_speakers, 'max_speakers': max_speakers}
+    if any(v is not None and (type(v) is not int or not 1 <= v <= 1000) for v in hints.values()):
+        raise ValueError('Speaker counts must be integers between 1 and 1000')
+    if min_speakers is not None and max_speakers is not None and min_speakers > max_speakers:
+        raise ValueError('min_speakers exceeds max_speakers')
+    if num_speakers is not None:
+        if (min_speakers is not None and num_speakers < min_speakers) or (max_speakers is not None and num_speakers > max_speakers):
+            raise ValueError('num_speakers is outside the supplied bounds')
+        return {'num_speakers': num_speakers}
+    return {k: v for k, v in hints.items() if v is not None}
 
 
 class SpeakerDiarizationCore:
-    """Speaker diarization core class"""
-    
-    def __init__(self, 
-                 model_name: str = "pyannote/speaker-diarization-3.1",
-                 use_gpu: bool = True,
-                 enable_compile: bool = True):
-        """
-        Initialize speaker diarization core
-        
-        Args:
-            model_name: Model name
-            use_gpu: Whether to use GPU
-            enable_compile: Whether to enable PyTorch compilation optimization
-        """
+    def __init__(self, model_name='/models/community-1', use_gpu=True, enable_compile=False):
+        # Keep the legacy constructor argument for existing local callers;
+        # no torch.compile in this baseline.
         self.model_name = model_name
-        self.use_gpu = use_gpu and torch.cuda.is_available()
-        self.enable_compile = enable_compile
-        
-        # Initialize components
+        self.use_gpu = use_gpu
         self.diarization = None
         self.diarization_post = DiarizationPostProcessor()
-        self.audio_pre = AudioPreProcessor()
-        
-        # Device information
-        self.device = torch.device("cuda" if self.use_gpu else "cpu")
-        
+        self._lock = Lock()
+        self.device = None
+
     def setup(self):
-        """Load pre-downloaded model"""
-        print("Initializing speaker diarization system...")
-        
-        # Initialize static-ffmpeg
-        print("Initializing static-ffmpeg...")
+        import torch
+        from pyannote.audio import Pipeline
+        model_path = Path(self.model_name)
+        if not model_path.is_dir():
+            raise RuntimeError('Bundled Community-1 model directory not found')
+        if self.use_gpu and not torch.cuda.is_available():
+            raise RuntimeError('CUDA is required for the GPU deployment')
+        self.device = torch.device('cuda' if self.use_gpu else 'cpu')
+        self.diarization = Pipeline.from_pretrained(str(model_path))
+        if self.diarization is None:
+            raise RuntimeError('Community-1 initialization failed')
+        self.diarization.to(self.device)
+        revision = model_path / 'UPSTREAM_REVISION'
+        if revision.exists():
+            print('Community-1 revision:', revision.read_text().strip())
+
+    def process_audio_file(self, audio_path, num_speakers=None, min_speakers=None, max_speakers=None):
+        import torch
+        if self.diarization is None:
+            raise RuntimeError('Call setup() before inference')
+        kwargs = speaker_hints(num_speakers, min_speakers, max_speakers)
+        audio = AudioPreProcessor()
         try:
-            ffmpeg_path, _ = static_ffmpeg.run.get_or_fetch_platform_executables_else_raise()
-            print(f"✅ static-ffmpeg initialization completed: {ffmpeg_path}")
-        except Exception as e:
-            print(f"⚠️ static-ffmpeg initialization failed: {e}")
-            raise RuntimeError(f"static-ffmpeg initialization failed: {e}")
+            path = audio.process(audio_path)
+            # Use in-memory waveform to avoid TorchCodec decoding differences.
+            with wave.open(path, 'rb') as wav:
+                if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != 16000:
+                    raise RuntimeError('Invalid normalized audio format')
+                if wav.getnframes() == 0:
+                    raise ValueError('Audio has no samples')
+                pcm = bytearray(wav.readframes(wav.getnframes()))
+            waveform = torch.frombuffer(pcm, dtype=torch.int16).to(torch.float32).div_(32768).unsqueeze(0)
+            with self._lock, torch.inference_mode():
+                result = self.diarization({'waveform': waveform, 'sample_rate': 16000}, **kwargs)
+                return self.diarization_post.process(result.speaker_diarization)
+        finally:
+            audio.cleanup()
 
-        with open('/app/hf_token', 'r') as f:
-            hf_token = f.read().strip()
-
-            # Load pipeline
-            print(f"Loading speaker diarization pipeline: {self.model_name}")
-            self.diarization = Pipeline.from_pretrained(
-                self.model_name,
-                use_auth_token=hf_token
-            )
-
-        if self.diarization is None:
-            raise RuntimeError("Model initialization failed, exiting program")
-        
-        # GPU optimization
-        if self.use_gpu:
-            print(f"Moving pipeline to device: {self.device}")
-            self.diarization.to(self.device)
-            
-            # Enable CUDA optimization
-            torch.backends.cuda.enable_flash_sdp(True)
-            torch.backends.cudnn.benchmark = True
-            print("✅ GPU optimization enabled")
-        
-        print("✅ Speaker diarization system initialization completed!")
-
-    def process_audio_file(self, 
-                          audio_path: str,
-                          num_speakers: Optional[int] = None,
-                          min_speakers: Optional[int] = None,
-                          max_speakers: Optional[int] = None) -> Dict[str, Any]:
-        """
-        Process audio file for speaker diarization
-        
-        Args:
-            audio_path: Audio file path
-            num_speakers: Specified number of speakers
-            min_speakers: Minimum number of speakers
-            max_speakers: Maximum number of speakers
-            
-        Returns:
-            Diarization result dictionary
-        """
-        if self.diarization is None:
-            raise RuntimeError("Model not initialized, please call setup() method first")
-            
-        # Preprocess audio
-        print(f"Preprocessing audio file: {audio_path}")
-        self.audio_pre.process(audio_path)
-
-        if self.audio_pre.error:
-            print(f"Audio preprocessing error: {self.audio_pre.error}")
-            result = self.diarization_post.empty_result()
-        else:
-            # Build parameters
-            kwargs = {}
-            if num_speakers is not None:
-                kwargs['num_speakers'] = num_speakers
-            if min_speakers is not None:
-                kwargs['min_speakers'] = min_speakers
-            if max_speakers is not None:
-                kwargs['max_speakers'] = max_speakers
-                
-            # Run diarization
-            result = self._run_diarization(**kwargs)
-
-        # Clean up temporary files
-        self.audio_pre.cleanup()
-        
-        return result
-
-    def _run_diarization(self, **kwargs) -> Dict[str, Any]:
-        """Run speaker diarization with parameter support"""
-        print('Running speaker diarization...')
-        
-        with torch.inference_mode():
-            diarization = self.diarization(
-                self.audio_pre.output_path, 
-                **kwargs
-            )
-        
-        return self.diarization_post.process_v3(diarization)
-
-    def get_device_info(self) -> Dict[str, Any]:
-        """Get device information"""
-        return {
-            "device": str(self.device),
-            "cuda_available": torch.cuda.is_available(),
-            "cuda_device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
-            "model_name": self.model_name,
-        } 
+    def get_device_info(self):
+        import torch
+        return {'device': str(self.device), 'cuda_available': torch.cuda.is_available(), 'cuda_device_count': torch.cuda.device_count(), 'model_name': self.model_name}
